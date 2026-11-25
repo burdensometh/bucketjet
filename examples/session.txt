@@ -1,0 +1,13 @@
+# Run bucketjet init on a fresh store, then pipe this file to bucketjet session STORE.
+put first lantern amber -
+put second needle steel -
+pin saved
+split wider
+put later lantern blue
+get lantern @saved
+get lantern
+compare @saved current
+scan
+verify
+status
+quit

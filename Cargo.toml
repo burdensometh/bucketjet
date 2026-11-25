@@ -1,0 +1,18 @@
+[package]
+name = "bucketjet"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "MIT"
+description = "Persistent linear hashing with physical buckets and retained views"
+
+[lib]
+name = "bucketjet"
+path = "src/lib.rs"
+
+[[bin]]
+name = "bucketjet"
+path = "src/main.rs"
+
+[profile.release]
+overflow-checks = true
