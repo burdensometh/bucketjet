@@ -39,7 +39,7 @@ pub fn bucket(
     bucket: u32,
 ) -> Result<BucketAudit> {
     let root = directory.root(bucket)?;
-    let mut walk = store.walk(root);
+    let mut walk = store.walk(&root);
     let mut physical = Vec::new();
     let mut digest = 0;
     let mut records = 0;
@@ -61,7 +61,7 @@ pub fn bucket(
             records += 1;
         }
     }
-    Ok(BucketAudit { bucket, root, physical, records, digest, read: walk.reads() })
+    Ok(BucketAudit { bucket, root: root.clone(), physical, records, digest, read: walk.reads() })
 }
 
 pub fn directory(store: &BucketStore, directory: &Directory, generation: u64) -> Result<Audit> {
@@ -98,7 +98,7 @@ pub fn reachable<'a>(
         reachability.views += 1;
         for root in &directory.roots {
             if root.head != 0 {
-                match heads.insert(root.head, *root) {
+                match heads.insert(root.head, root.clone()) {
                     Some(prior) if prior != *root => return Err(Error::Corrupt(format!(
                         "head {} has inconsistent reachability metadata", root.head
                     ))),
@@ -108,7 +108,7 @@ pub fn reachable<'a>(
         }
     }
     for root in heads.into_values() {
-        let mut chain = store.walk(root);
+        let mut chain = store.walk(&root);
         while let Some(page) = chain.read_next()? {
             reachability.pages.insert(page.id);
         }

@@ -170,7 +170,7 @@ pub fn receipt(value: &Transaction) -> Json {
         ])
     });
     let roots = value.updates.iter().map(|(id, value)| {
-        object([("bucket", (*id).into()), ("root", root(*value))])
+        object([("bucket", (*id).into()), ("root", root(value.clone()))])
     });
     object([
         ("generation", value.generation.into()),

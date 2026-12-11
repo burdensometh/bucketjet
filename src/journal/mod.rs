@@ -9,8 +9,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-const CHECKPOINT_MAGIC: [u8; 4] = *b"BJC1";
-const WAL_MAGIC: [u8; 4] = *b"BJW1";
+const CHECKPOINT_MAGIC: [u8; 4] = *b"BJC2";
+const WAL_MAGIC: [u8; 4] = *b"BJW2";
 pub const CHECKPOINT_NAME: &str = "checkpoint.bjc";
 pub const WAL_NAME: &str = "events.bjw";
 

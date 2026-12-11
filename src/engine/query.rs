@@ -114,7 +114,7 @@ impl Engine {
         let hash = directory.hash(key);
         let bucket = directory.route_hash(hash);
         let root = directory.root(bucket)?;
-        let (record, read) = self.pages.find(root, key)?;
+        let (record, read) = self.pages.find(&root, key)?;
         Ok(LookUp {
             generation,
             layout: directory.layout,
@@ -142,7 +142,8 @@ impl Engine {
             None => 0..directory.count(),
         };
         for bucket in range {
-            let mut pages = self.pages.walk(directory.root(bucket)?);
+            let root = directory.root(bucket)?;
+            let mut pages = self.pages.walk(&root);
             while let Some(page) = pages.read_next()? {
                 for record in page.records {
                     scan.records.push(RecordAt { bucket, page: page.id, record });

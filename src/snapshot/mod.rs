@@ -160,7 +160,7 @@ impl Catalog {
             if root.head != 0 && root.head <= self.page_highwater {
                 return Err(Error::Corrupt("commit reuses an allocated page identity".into()));
             }
-            directory.replace(*bucket, *root)?;
+            directory.replace(*bucket, root.clone())?;
             prior = Some(*bucket);
         }
         transaction.validate_shape()?;

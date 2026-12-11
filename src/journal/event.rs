@@ -89,7 +89,7 @@ impl Transaction {
         encoder.count(self.updates.len())?;
         for (bucket, root) in &self.updates {
             encoder.u32(*bucket);
-            root.encode(encoder);
+            root.encode(encoder)?;
         }
         encoder.count(self.effects.len())?;
         for effect in &self.effects {

@@ -144,7 +144,8 @@ impl Engine {
         }
         let mut replacements = Vec::new();
         for (bucket, changes) in by_bucket {
-            let (mut records, read) = self.pages.collect(directory.root(bucket)?)?;
+            let root = directory.root(bucket)?;
+            let (mut records, read) = self.pages.collect(&root)?;
             writes.read.add(read);
             let mut keys = std::collections::BTreeSet::new();
             for change in changes {
@@ -194,7 +195,8 @@ impl Engine {
         next.reshape(shape)?;
         match shape {
             Shape::Split { source, new_bucket } => {
-                let (before, read) = self.pages.collect(current.root(source)?)?;
+                let source_root = current.root(source)?;
+                let (before, read) = self.pages.collect(&source_root)?;
                 writes.read.add(read);
                 writes.meter.reshaped_records = before.len() as u64;
                 let mut stay = BTreeMap::new();
@@ -213,8 +215,10 @@ impl Engine {
                 }
             }
             Shape::Merge { survivor, retired } => {
-                let (mut records, left) = self.pages.collect(current.root(survivor)?)?;
-                let (siblings, right) = self.pages.collect(current.root(retired)?)?;
+                let survivor_root = current.root(survivor)?;
+                let retired_root = current.root(retired)?;
+                let (mut records, left) = self.pages.collect(&survivor_root)?;
+                let (siblings, right) = self.pages.collect(&retired_root)?;
                 writes.read.add(left);
                 writes.read.add(right);
                 writes.moved = siblings.len() as u64;
