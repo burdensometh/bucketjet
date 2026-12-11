@@ -84,7 +84,7 @@ pub const OPERATIONS: &[&str] = &[
     "status", "recovery", "get KEY [VIEW]", "put LABEL KEY VALUE [COND]",
     "delete LABEL KEY [COND]", "batch LABEL [KEY VALUE|! COND]...",
     "scan [VIEW [BUCKET]]", "buckets [VIEW [BUCKET]]", "compare VIEW VIEW",
-    "verify [VIEW [BUCKET]]", "history", "pins", "pin NAME [VIEW]", "unpin NAME",
+    "verify [VIEW [BUCKET] [full]]", "history", "pins", "pin NAME [VIEW]", "unpin NAME",
     "receipt GENERATION", "receipts LABEL", "prune CUTOFF",
     "split [LABEL]", "merge [LABEL]", "balance", "physical", "vacuum", "checkpoint",
     "stop POINT OPERATION...", "help",
@@ -132,15 +132,32 @@ pub fn execute(
         ("batch", [label, changes @ ..]) => {
             Ok(output::commit(engine.write((*label).to_owned(), batch(changes)?, fault)?))
         }
-        ("scan" | "buckets" | "verify", []) | ("scan" | "buckets" | "verify", [_] | [_, _]) => {
+        ("scan" | "buckets", []) | ("scan" | "buckets", [_] | [_, _]) => {
             let selected = view(arguments.first().copied())?;
             let bucket = optional_bucket(arguments.get(1).copied())?;
-            match (name, bucket) {
-                ("scan", bucket) => Ok(output::scan(engine.scan(&selected, bucket)?)),
-                ("buckets", bucket) => Ok(output::bucket_info(engine.bucket_info(&selected, bucket)?)),
-                ("verify", Some(bucket)) => Ok(output::bucket_audit(engine.audit_bucket(&selected, bucket)?)),
-                ("verify", None) => Ok(output::audit(engine.audit(&selected)?)),
+            match name {
+                "scan" => Ok(output::scan(engine.scan(&selected, bucket)?)),
+                "buckets" => Ok(output::bucket_info(engine.bucket_info(&selected, bucket)?)),
                 _ => unreachable!(),
+            }
+        }
+        ("verify", []) | ("verify", [_] | [_, _] | [_, _, _]) => {
+            let mut view_args = arguments;
+            let full = matches!(view_args.last().copied(), Some("full"));
+            if full {
+                view_args = &view_args[..view_args.len() - 1];
+            }
+            let selected = view(view_args.first().copied())?;
+            let bucket = optional_bucket(view_args.get(1).copied())?;
+            match (bucket, full) {
+                (Some(bucket), false) => {
+                    Ok(output::bucket_audit(engine.audit_bucket(&selected, bucket)?))
+                }
+                (Some(bucket), true) => {
+                    Ok(output::bucket_audit(engine.audit_bucket_full(&selected, bucket)?))
+                }
+                (None, false) => Ok(output::audit(engine.audit(&selected)?)),
+                (None, true) => Ok(output::audit(engine.audit_full(&selected)?)),
             }
         }
         ("compare", [left, right]) => {

@@ -146,6 +146,11 @@ pub fn audit(value: Audit) -> Json {
         ("digest", format!("{:016x}", value.digest).into()),
         ("read", counts(value.read)),
         ("max_bucket_pages", value.max_bucket_pages.into()),
+        ("full", value.full.into()),
+        ("baseline", value.baseline.into()),
+        ("reused_buckets", value.reused_buckets.into()),
+        ("verified_buckets", value.verified_buckets.into()),
+        ("physical_pages", value.physical_pages.into()),
     ])
 }
 
@@ -157,6 +162,7 @@ pub fn bucket_audit(value: BucketAudit) -> Json {
         ("records", value.records.into()),
         ("digest", format!("{:016x}", value.digest).into()),
         ("read", counts(value.read)),
+        ("full", value.full.into()),
     ])
 }
 

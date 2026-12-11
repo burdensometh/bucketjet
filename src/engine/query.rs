@@ -183,12 +183,39 @@ impl Engine {
 
     pub fn audit(&self, view: &View) -> Result<Audit> {
         let (generation, directory) = self.catalog.resolve(view)?;
-        verify::directory(&self.pages, &directory, generation)
+        let history = self.catalog.history().map(|(version, view)| (version, &**view));
+        self.verifier
+            .borrow_mut()
+            .directory(&self.pages, &directory, generation, false, history)
+    }
+
+    /// Force a complete physical traversal, ignoring every cached conclusion.
+    /// The result must equal an incremental verification of the same view
+    /// apart from physical read accounting.
+    pub fn audit_full(&self, view: &View) -> Result<Audit> {
+        let (generation, directory) = self.catalog.resolve(view)?;
+        self.verifier.borrow_mut().directory(
+            &self.pages,
+            &directory,
+            generation,
+            true,
+            std::iter::empty(),
+        )
     }
 
     pub fn audit_bucket(&self, view: &View, bucket: u32) -> Result<BucketAudit> {
         let (generation, directory) = self.catalog.resolve(view)?;
-        verify::bucket(&self.pages, &directory, generation, bucket)
+        self.verifier
+            .borrow_mut()
+            .bucket(&self.pages, &directory, generation, bucket, false)
+    }
+
+    /// Full physical verification of one bucket chain.
+    pub fn audit_bucket_full(&self, view: &View, bucket: u32) -> Result<BucketAudit> {
+        let (generation, directory) = self.catalog.resolve(view)?;
+        self.verifier
+            .borrow_mut()
+            .bucket(&self.pages, &directory, generation, bucket, true)
     }
 
     fn reachability(&self) -> Result<verify::Reachability> {

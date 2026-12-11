@@ -8,7 +8,10 @@ use crate::buckets::BucketStore;
 use crate::journal::event::Event;
 use crate::journal::{Fault, Journal, Recovery};
 use crate::snapshot::{Catalog, View};
+use crate::verify::Verifier;
 use crate::{Error, Result};
+use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::path::Path;
 
 pub const DEFAULT_SEED: u64 = 0x5279_d68e_7ad4_61ab;
@@ -18,6 +21,9 @@ pub struct Engine {
     pub(crate) catalog: Catalog,
     pub(crate) pages: BucketStore,
     journal: Journal,
+    /// Caches still-valid per-chain verification conclusions so verifying a
+    /// new retained generation only reads the chains that actually changed.
+    pub(crate) verifier: RefCell<Verifier>,
 }
 
 impl Engine {
@@ -30,7 +36,7 @@ impl Engine {
         let (journal, catalog) = Journal::open(root)?;
         let mut pages = BucketStore::open(root)?;
         pages.reserve_after(catalog.page_highwater)?;
-        Ok(Self { catalog, pages, journal })
+        Ok(Self { catalog, pages, journal, verifier: RefCell::new(Verifier::new()) })
     }
 
     pub fn recovery(&self) -> Recovery {
@@ -63,6 +69,8 @@ impl Engine {
         let count = self.catalog.count_trim(cutoff);
         if count > 0 {
             self.commit(Event::Trim { cutoff }, Fault::None)?;
+            let retained: BTreeSet<u64> = self.catalog.history().map(|(generation, _)| generation).collect();
+            self.verifier.get_mut().sync_retained(&retained);
         }
         Ok(count)
     }
