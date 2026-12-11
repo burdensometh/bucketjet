@@ -33,10 +33,14 @@ impl BucketRef {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if (self.head == 0) != (self.pages == 0)
-            || (self.head == 0) != (self.records == 0)
-            || (self.head == 0) != (self.bytes == 0)
-            || u64::from(self.pages) > self.records
+        // A non-empty root must advertise a head, at least one page, at least one
+        // record and some bytes; an empty root must advertise nothing at all.
+        // Manifest buckets can carry more physical pages than records, so the
+        // traversal checks in the bucket store guard counts instead of a ratio.
+        let non_empty = self.head != 0;
+        if non_empty != (self.pages != 0)
+            || non_empty != (self.records != 0)
+            || non_empty != (self.bytes != 0)
         {
             return Err(Error::Corrupt("inconsistent bucket root counts".into()));
         }

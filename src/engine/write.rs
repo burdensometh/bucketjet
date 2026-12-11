@@ -1,11 +1,11 @@
 use super::Engine;
-use crate::buckets::{IoCount, Record};
+use crate::buckets::{Collection, IoCount, Record};
 use crate::directory::{BucketRef, Shape};
 use crate::journal::Fault;
 use crate::journal::event::{Effect, Event, Transaction};
 use crate::snapshot::Meter;
 use crate::{Error, MAX_BATCH, MAX_VALUE, Result, validate_key, validate_label};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Condition {
@@ -66,6 +66,8 @@ struct Writes {
     shape: Shape,
     label: String,
     read: IoCount,
+    /// Physical pages and bytes actually allocated during this transaction.
+    written: IoCount,
     meter: Meter,
     effects: Vec<Effect>,
     updates: Vec<(u32, BucketRef)>,
@@ -73,15 +75,17 @@ struct Writes {
 }
 
 impl Writes {
-    fn record_pages(&mut self, bucket: u32, root: BucketRef) {
-        self.meter.allocated_pages += u64::from(root.pages);
-        self.meter.allocated_bytes += root.bytes;
+    fn record_pages(&mut self, bucket: u32, root: BucketRef, written: IoCount) {
+        self.written.add(written);
         self.updates.push((bucket, root));
     }
 }
 
 impl Engine {
     fn finish(&mut self, writes: Writes, fault: Fault) -> Result<CommitReport> {
+        let mut meter = writes.meter;
+        meter.allocated_pages = writes.written.pages;
+        meter.allocated_bytes = writes.written.bytes;
         let transaction = Transaction {
             generation: writes.generation,
             prior_layout: writes.prior_layout,
@@ -89,13 +93,13 @@ impl Engine {
             label: writes.label,
             updates: writes.updates,
             effects: writes.effects,
-            meter: writes.meter,
+            meter,
         };
         let directory = self.catalog.preview(&transaction)?;
         let report = CommitReport {
             generation: transaction.generation,
             layout: directory.layout,
-            pages: IoCount { pages: writes.meter.allocated_pages, bytes: writes.meter.allocated_bytes },
+            pages: IoCount { pages: meter.allocated_pages, bytes: meter.allocated_bytes },
             read: writes.read,
             affected: transaction.updates.iter().map(|(id, _)| *id).collect(),
             changed: transaction.effects.len(),
@@ -116,6 +120,7 @@ impl Engine {
             shape,
             label,
             read: IoCount::default(),
+            written: IoCount::default(),
             meter: Meter::default(),
             effects: Vec::new(),
             updates: Vec::new(),
@@ -142,35 +147,40 @@ impl Engine {
             }
             by_bucket.entry(directory.route(&change.key)).or_default().push(change);
         }
-        let mut replacements = Vec::new();
+        // The physical layout of each affected bucket is collected before any
+        // conditions are tested, so an aborted transaction allocates nothing.
+        let mut pending: Vec<(u32, BucketRef, Collection)> = Vec::new();
         for (bucket, changes) in by_bucket {
-            let (mut records, read) = self.pages.collect(directory.root(bucket)?)?;
-            writes.read.add(read);
-            let mut keys = std::collections::BTreeSet::new();
+            let previous = directory.root(bucket)?;
+            let mut collection = self.pages.collect_groups(previous)?;
+            writes.read.add(collection.read);
+            let mut keys = BTreeSet::new();
             for change in changes {
                 if !keys.insert(change.key.clone()) {
                     return Err(Error::Invalid("transaction repeats a key".into()));
                 }
-                let previous = records.get(&change.key).map(|record| record.revision);
-                if !change.condition.check(previous) {
+                let observed = collection.rows.get(&change.key).map(|record| record.revision);
+                if !change.condition.check(observed) {
                     return Err(Error::Conflict(format!(
                         "comparison failed in bucket {bucket}, observed revision {}",
-                        previous.unwrap_or(0)
+                        observed.unwrap_or(0)
                     )));
                 }
                 if let Some(value) = &change.value {
                     let record = Record::new(change.key.clone(), value.clone(), writes.generation)?;
-                    records.insert(change.key.clone(), record);
+                    collection.rows.insert(change.key.clone(), record);
                 } else {
-                    records.remove(&change.key);
+                    collection.rows.remove(&change.key);
                 }
-                writes.effects.push(Effect { key: change.key, value: change.value, previous });
+                writes.effects.push(Effect { key: change.key, value: change.value, previous: observed });
             }
-            replacements.push((bucket, records));
+            pending.push((bucket, previous, collection));
         }
-        for (bucket, records) in replacements {
-            let root = self.pages.write_chain(records, writes.generation)?;
-            writes.record_pages(bucket, root);
+        for (bucket, previous, mut collection) in pending {
+            let target = std::mem::take(&mut collection.rows);
+            let (root, written) =
+                self.pages.rewrite_bucket(previous, &collection, target, writes.generation)?;
+            writes.record_pages(bucket, root, written);
         }
         writes.effects.sort_by(|a, b| a.key.cmp(&b.key));
         writes.meter.successful_writes = writes.effects.len() as u64;
@@ -209,7 +219,8 @@ impl Engine {
                 writes.moved = move_to.len() as u64;
                 for (bucket, records) in [(source, stay), (new_bucket, move_to)] {
                     let root = self.pages.write_chain(records, writes.generation)?;
-                    writes.record_pages(bucket, root);
+                    let written = IoCount { pages: u64::from(root.pages), bytes: root.bytes };
+                    writes.record_pages(bucket, root, written);
                 }
             }
             Shape::Merge { survivor, retired } => {
@@ -225,7 +236,8 @@ impl Engine {
                     }
                 }
                 let root = self.pages.write_chain(records, writes.generation)?;
-                writes.record_pages(survivor, root);
+                let written = IoCount { pages: u64::from(root.pages), bytes: root.bytes };
+                writes.record_pages(survivor, root, written);
             }
             Shape::Stable => return Err(Error::Invalid("reshape requires a partner".into())),
         }

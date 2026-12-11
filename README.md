@@ -1,6 +1,6 @@
 # BucketJet
 
-BucketJet is a persistent Rust key-value engine using a linear hash directory. Each split changes one source bucket and its new partner. A bucket is an ordered chain of immutable pages carrying full binary keys, values, and record revisions. The engine retains directory versions for point reads, scans, and physical verification.
+BucketJet is a persistent Rust key-value engine using a linear hash directory. Each split changes one source bucket and its new partner. A bucket is an ordered set of immutable pages carrying full binary keys, values, and record revisions. Small buckets are flat leaf chains; once a bucket reaches twelve physical pages it gains a manifest chain that addresses its leaves individually, so rewriting one key only reallocates that leaf and the small manifest instead of the whole bucket. The engine retains directory versions for point reads, scans, and physical verification.
 
 ## Build and open a store
 
