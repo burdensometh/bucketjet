@@ -1,7 +1,9 @@
 mod query;
+mod traverse;
 mod write;
 
 pub use query::{BucketInfo, CollectionReport, InspectChange, LookUp, PhysicalReport, RecordAt, ScanResult, Status};
+pub use traverse::{TraversalBatch, TraversalCursor, TraversalRow, MAX_TRAVERSE_BATCH};
 pub use write::{CommitReport, Condition, Mutation};
 
 use crate::buckets::BucketStore;
@@ -35,6 +37,10 @@ impl Engine {
 
     pub fn recovery(&self) -> Recovery {
         self.journal.recovery
+    }
+
+    pub fn seed(&self) -> u64 {
+        self.catalog.current().seed
     }
 
     fn commit(&mut self, event: Event, fault: Fault) -> Result<()> {

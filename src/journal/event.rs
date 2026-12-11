@@ -126,6 +126,8 @@ pub enum Event {
     Pin { name: String, generation: u64 },
     Unpin { name: String },
     Trim { cutoff: u64 },
+    TraverseOpen { name: String, generation: u64, bucket: Option<u32> },
+    TraverseClose { name: String },
 }
 
 impl Event {
@@ -150,6 +152,22 @@ impl Event {
                 encoder.u8(3);
                 encoder.u64(*cutoff);
             }
+            Self::TraverseOpen { name, generation, bucket } => {
+                encoder.u8(4);
+                encoder.sized(name.as_bytes())?;
+                encoder.u64(*generation);
+                match bucket {
+                    Some(bucket) => {
+                        encoder.u8(1);
+                        encoder.u32(*bucket);
+                    }
+                    None => encoder.u8(0),
+                }
+            }
+            Self::TraverseClose { name } => {
+                encoder.u8(5);
+                encoder.sized(name.as_bytes())?;
+            }
         }
         Ok(encoder.finish())
     }
@@ -162,6 +180,17 @@ impl Event {
             1 => Self::Pin { name: decoder.string(MAX_LABEL)?, generation: decoder.u64()? },
             2 => Self::Unpin { name: decoder.string(MAX_LABEL)? },
             3 => Self::Trim { cutoff: decoder.u64()? },
+            4 => {
+                let name = decoder.string(MAX_LABEL)?;
+                let generation = decoder.u64()?;
+                let bucket = match decoder.u8()? {
+                    0 => None,
+                    1 => Some(decoder.u32()?),
+                    tag => return Err(Error::Corrupt(format!("unknown traversal scope tag {tag}"))),
+                };
+                Self::TraverseOpen { name, generation, bucket }
+            }
+            5 => Self::TraverseClose { name: decoder.string(MAX_LABEL)? },
             tag => return Err(Error::Corrupt(format!("unknown journal event {tag}"))),
         };
         decoder.end()?;

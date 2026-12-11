@@ -27,6 +27,16 @@ Each standalone command opens the actual store and writes one JSON envelope. Suc
 
 A conditional write uses `*` for unconditional, `-` for absence, or a positive record revision. `batch LABEL KEY VALUE CONDITION ...` commits all changes in one generation. Use `!` as the value for deletion in a batch. Labels are visible in `receipt GENERATION` and searchable with `receipts LABEL`. Labels can group commits and may repeat.
 
+## Read a large bucket in resumable batches
+
+A traversal pins a fixed point in time and then walks the immutable page chains in bounded batches, so directory splits and merges, rewrites, and deletes between batches never change what is returned.
+
+- `traverse NAME [VIEW [BUCKET]]` opens a named traversal against `current`, a generation, or a pin, optionally limited to one bucket. It retains the selected directory and every page it reaches until the traversal closes, and returns an opaque resumption token.
+- `tread TOKEN LIMIT` returns at most `LIMIT` rows (1 to 10000) plus the next token. Draining the tokens returns each key of the opening snapshot exactly once, with its value and revision as they were when the traversal opened, even if the key has since moved buckets, been rewritten, or been deleted. A finished token keeps answering with an empty batch and `done: true`.
+- `tclose NAME` ends the traversal and releases its retention; afterwards `prune` and `vacuum` reclaim the snapshot's old pages as usual. Reading with a token after its traversal closed is a `missing` error. `tlist` shows open traversals.
+
+The token contains the full resumption position (generation, bucket, page id, in-page index, and the opening root) guarded by a checksum, so a token handed to a caller still works after the process exits and reopens. Traversals, like pins, are journaled and captured by `checkpoint`, and protect their generation from `prune` while open.
+
 ## Interact with a running store
 
 `bucketjet session STORE` reads one whitespace-separated operation per line and returns one JSON envelope per command. This avoids reopening the store between operations. `quit` closes the session. To have separate simultaneous clients, run `bucketjet serve STORE 0`. The server binds the loopback interface and prints the assigned port. Run `bucketjet client PORT get KEY` or another operation from a second terminal. Each client connection sends one command. A store has one exclusive engine owner. Issue maintenance and inspection operations through the active owner. Pass a positive balance interval in milliseconds as the final argument to `serve` to run automatic split checks. The owner and its test data can run under an ordinary account without external services, mounts, or a container runtime.

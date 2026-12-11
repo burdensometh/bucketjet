@@ -1,7 +1,7 @@
 use super::format::{Json, array, hex, object, text};
 use crate::buckets::{IoCount, Record};
 use crate::directory::{BucketRef, Shape};
-use crate::engine::{BucketInfo, CommitReport, LookUp, PhysicalReport, ScanResult, Status};
+use crate::engine::{BucketInfo, CommitReport, LookUp, PhysicalReport, ScanResult, Status, TraversalBatch};
 use crate::journal::Recovery;
 use crate::journal::event::Transaction;
 use crate::snapshot::Meter;
@@ -190,4 +190,50 @@ pub fn recovery(value: Recovery) -> Json {
         ("covered", value.records_covered.into()),
         ("discarded", value.bytes_discarded.into()),
     ])
+}
+
+pub fn traversal_cursor(
+    name: &str,
+    generation: u64,
+    scope: Option<u32>,
+    token: String,
+) -> Json {
+    object([
+        ("name", name.into()),
+        ("generation", generation.into()),
+        ("bucket", scope.into()),
+        ("token", token.into()),
+    ])
+}
+
+pub fn traversal_batch(engine: &crate::engine::Engine, value: TraversalBatch) -> Json {
+    let TraversalBatch { name, generation, rows, next, done, read } = value;
+    let count = rows.len();
+    let token = next.encode(engine.seed());
+    let rendered = rows.into_iter().map(|entry| {
+        object([
+            ("bucket", entry.bucket.into()),
+            ("page", entry.page.into()),
+            ("record", record(entry.record)),
+        ])
+    });
+    object([
+        ("name", name.into()),
+        ("generation", generation.into()),
+        ("read", counts(read)),
+        ("rows", array(rendered)),
+        ("count", count.into()),
+        ("done", done.into()),
+        ("token", token.into()),
+    ])
+}
+
+pub fn traversals(values: Vec<(String, crate::snapshot::Traversal)>) -> Json {
+    array(values.into_iter().map(|(name, traversal)| {
+        object([
+            ("name", name.into()),
+            ("generation", traversal.generation.into()),
+            ("bucket", traversal.bucket.into()),
+        ])
+    }))
 }

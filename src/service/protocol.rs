@@ -85,6 +85,7 @@ pub const OPERATIONS: &[&str] = &[
     "delete LABEL KEY [COND]", "batch LABEL [KEY VALUE|! COND]...",
     "scan [VIEW [BUCKET]]", "buckets [VIEW [BUCKET]]", "compare VIEW VIEW",
     "verify [VIEW [BUCKET]]", "history", "pins", "pin NAME [VIEW]", "unpin NAME",
+    "traverse NAME [VIEW [BUCKET]]", "tread TOKEN LIMIT", "tclose NAME", "tlist",
     "receipt GENERATION", "receipts LABEL", "prune CUTOFF",
     "split [LABEL]", "merge [LABEL]", "balance", "physical", "vacuum", "checkpoint",
     "stop POINT OPERATION...", "help",
@@ -101,7 +102,10 @@ pub fn execute(
     if fault != Fault::None {
         let valid = match fault {
             Fault::AfterCheckpoint => name == "checkpoint",
-            _ => matches!(name, "put" | "delete" | "batch" | "split" | "merge"),
+            _ => matches!(
+                name,
+                "put" | "delete" | "batch" | "split" | "merge" | "traverse" | "tclose"
+            ),
         };
         if !valid {
             return Err(Error::Invalid(format!("stop point {fault:?} does not apply to {name}")));
@@ -167,6 +171,27 @@ pub fn execute(
             let generation = engine.unpin((*name).to_owned())?;
             Ok(object([("name", (*name).into()), ("generation", generation.into())]))
         }
+        ("traverse", [name] | [name, _] | [name, _, _]) => {
+            let selected = view(arguments.get(1).copied())?;
+            let bucket = optional_bucket(arguments.get(2).copied())?;
+            let cursor = engine.open_traversal((*name).to_owned(), selected, bucket, fault)?;
+            let token = cursor.encode(engine.seed());
+            Ok(output::traversal_cursor(
+                &cursor.name,
+                cursor.generation,
+                cursor.scope,
+                token,
+            ))
+        }
+        ("tread", [token, limit]) => {
+            let limit = number(limit, "traversal batch limit")?;
+            Ok(output::traversal_batch(engine, engine.read_traversal(token, limit)?))
+        }
+        ("tclose", [name]) => {
+            engine.close_traversal((*name).to_owned(), fault)?;
+            Ok(object([("name", (*name).into()), ("closed", true.into())]))
+        }
+        ("tlist", []) => Ok(output::traversals(engine.traversals())),
         ("receipt", [id]) => {
             let transaction = engine.receipt(number(id, "receipt")?)?;
             Ok(output::receipt(transaction.as_ref()))

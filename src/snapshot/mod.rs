@@ -7,12 +7,21 @@ use std::sync::Arc;
 
 const MAX_VIEWS: usize = 2_000_000;
 const MAX_PINS: usize = 100_000;
+const MAX_TRAVERSALS: usize = 100_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum View {
     Current,
     Generation(u64),
     Pin(String),
+}
+
+/// A retained snapshot for a resumable key traversal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Traversal {
+    pub generation: u64,
+    /// `None` means every bucket of the directory; otherwise a single bucket.
+    pub bucket: Option<u32>,
 }
 
 pub struct Catalog {
@@ -23,6 +32,7 @@ pub struct Catalog {
     pub statistics: Meter,
     views: BTreeMap<u64, Arc<Directory>>,
     pins: BTreeMap<String, u64>,
+    traversals: BTreeMap<String, Traversal>,
     commits: BTreeMap<u64, Arc<Transaction>>,
 }
 
@@ -75,6 +85,7 @@ impl Catalog {
             statistics: Meter::default(),
             views: BTreeMap::from([(0, Arc::new(Directory::initial(seed)))]),
             pins: BTreeMap::new(),
+            traversals: BTreeMap::new(),
             commits: BTreeMap::new(),
         })
     }
@@ -120,14 +131,47 @@ impl Catalog {
         self.pins.iter().map(|(name, generation)| (name.as_str(), *generation))
     }
 
+    pub fn traversal(&self, name: &str) -> Option<&Traversal> {
+        self.traversals.get(name)
+    }
+
+    pub fn traversals(&self) -> impl Iterator<Item = (&str, &Traversal)> {
+        self.traversals.iter().map(|(name, traversal)| (name.as_str(), traversal))
+    }
+
+    pub fn validate_traversal(&self, name: &str, generation: u64, bucket: Option<u32>) -> Result<()> {
+        validate_label(name)?;
+        let directory = self.resolve(&View::Generation(generation))?.1;
+        if let Some(bucket) = bucket
+            && bucket >= directory.count()
+        {
+            return Err(Error::Missing(format!(
+                "bucket {bucket} does not exist in layout {}", directory.layout
+            )));
+        }
+        if self.traversals.get(name).is_some() {
+            return Err(Error::Conflict(format!("traversal {name} is already open")));
+        }
+        if self.traversals.len() >= MAX_TRAVERSALS {
+            return Err(Error::Conflict("traversal capacity exhausted".into()));
+        }
+        Ok(())
+    }
+
+    fn retained_generations(&self) -> BTreeSet<u64> {
+        let mut retained: BTreeSet<_> = self.pins.values().copied().collect();
+        retained.extend(self.traversals.values().map(|traversal| traversal.generation));
+        retained
+    }
+
     pub fn history(&self) -> impl DoubleEndedIterator<Item = (u64, &Arc<Directory>)> {
         self.views.iter().map(|(generation, view)| (*generation, view))
     }
 
     pub fn count_trim(&self, cutoff: u64) -> usize {
-        let pinned: BTreeSet<_> = self.pins.values().copied().collect();
+        let retained = self.retained_generations();
         self.views.keys().filter(|generation| {
-            **generation < cutoff && **generation != self.generation && !pinned.contains(generation)
+            **generation < cutoff && **generation != self.generation && !retained.contains(generation)
         }).count()
     }
 
@@ -192,11 +236,20 @@ impl Catalog {
                 }
             }
             Event::Trim { cutoff } => {
-                let pinned: BTreeSet<_> = self.pins.values().copied().collect();
+                let retained = self.retained_generations();
                 self.views.retain(|generation, _| {
-                    *generation >= cutoff || *generation == self.generation || pinned.contains(generation)
+                    *generation >= cutoff || *generation == self.generation || retained.contains(generation)
                 });
                 self.commits.retain(|generation, _| self.views.contains_key(generation));
+            }
+            Event::TraverseOpen { name, generation, bucket } => {
+                self.validate_traversal(&name, generation, bucket)?;
+                self.traversals.insert(name, Traversal { generation, bucket });
+            }
+            Event::TraverseClose { name } => {
+                if self.traversals.remove(&name).is_none() {
+                    return Err(Error::Corrupt(format!("traversal close references missing traversal {name}")));
+                }
             }
         }
         self.serial = serial;
@@ -218,6 +271,18 @@ impl Catalog {
         for (name, generation) in &self.pins {
             encoder.sized(name.as_bytes())?;
             encoder.u64(*generation);
+        }
+        encoder.count(self.traversals.len())?;
+        for (name, traversal) in &self.traversals {
+            encoder.sized(name.as_bytes())?;
+            encoder.u64(traversal.generation);
+            match traversal.bucket {
+                Some(bucket) => {
+                    encoder.u8(1);
+                    encoder.u32(bucket);
+                }
+                None => encoder.u8(0),
+            }
         }
         encoder.count(self.commits.len())?;
         for commit in self.commits.values() {
@@ -254,6 +319,24 @@ impl Catalog {
                 return Err(Error::Corrupt("invalid retained pin".into()));
             }
         }
+        let mut traversals = BTreeMap::new();
+        let traversal_count = decoder.count(MAX_TRAVERSALS)?;
+        for _ in 0..traversal_count {
+            let name = decoder.string(MAX_LABEL)?;
+            let version = decoder.u64()?;
+            let bucket = match decoder.u8()? {
+                0 => None,
+                1 => Some(decoder.u32()?),
+                tag => return Err(Error::Corrupt(format!("unknown traversal scope tag {tag}"))),
+            };
+            let directory = views.get(&version)
+                .ok_or_else(|| Error::Corrupt(format!("traversal {name} retains missing generation {version}")))?;
+            if bucket.is_some_and(|bucket| bucket >= directory.count())
+                || traversals.insert(name.clone(), Traversal { generation: version, bucket }).is_some()
+            {
+                return Err(Error::Corrupt("invalid retained traversal".into()));
+            }
+        }
         let mut commits = BTreeMap::new();
         let commit_count = decoder.count(MAX_VIEWS)?;
         for _ in 0..commit_count {
@@ -270,6 +353,6 @@ impl Catalog {
         {
             return Err(Error::Corrupt("incomplete checkpoint catalog".into()));
         }
-        Ok(Self { serial, generation, page_highwater, target_records, statistics, views, pins, commits })
+        Ok(Self { serial, generation, page_highwater, target_records, statistics, views, pins, traversals, commits })
     }
 }
