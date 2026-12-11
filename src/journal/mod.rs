@@ -12,7 +12,10 @@ use std::path::{Path, PathBuf};
 const CHECKPOINT_MAGIC: [u8; 4] = *b"BJC1";
 const WAL_MAGIC: [u8; 4] = *b"BJW1";
 pub const CHECKPOINT_NAME: &str = "checkpoint.bjc";
+pub const CHECKPOINT_BACKUP_NAME: &str = "checkpoint.bjc.bak";
+const QUARANTINE_NAME: &str = "checkpoint.bjc.quarantine";
 pub const WAL_NAME: &str = "events.bjw";
+const WAL_TMP_NAME: &str = "events.bjw.tmp";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Fault {
@@ -50,6 +53,10 @@ pub struct Recovery {
     pub records_applied: u64,
     pub records_covered: u64,
     pub bytes_discarded: u64,
+    /// The primary checkpoint was damaged and recovery fell back to the retained backup.
+    pub recovered_from_backup: bool,
+    /// The damaged primary checkpoint bytes were preserved under a quarantine name.
+    pub quarantined_checkpoint: bool,
 }
 
 pub struct Journal {
@@ -86,7 +93,57 @@ impl Journal {
 
     pub fn open(root: &Path) -> Result<(Self, Catalog)> {
         let _lock = Self::lock(root)?;
-        let mut catalog = Self::read_checkpoint(root)?;
+        let primary = root.join(CHECKPOINT_NAME);
+        let backup = root.join(CHECKPOINT_BACKUP_NAME);
+        let mut catalog = match Self::read_checkpoint_file(&primary) {
+            Ok(catalog) => catalog,
+            Err(primary_error) => {
+                // The primary is absent or damaged. Rebuilding is only justified when an older,
+                // intact backup checkpoint plus the complete WAL covering every later write exist.
+                let mut recovered = match Self::read_checkpoint_file(&backup) {
+                    Ok(catalog) => catalog,
+                    // With no backup either, the store genuinely cannot be established: keep the
+                    // underlying missing/corrupt status rather than masking it.
+                    Err(backup_error) if matches!(backup_error, Error::Missing(_)) => {
+                        return Err(backup_error);
+                    }
+                    Err(backup_error) => {
+                        return Err(Error::Corrupt(format!(
+                            "primary checkpoint unreadable ({primary_error}) and backup checkpoint \
+                             cannot establish the store ({backup_error})"
+                        )));
+                    }
+                };
+                let mut log = OpenOptions::new().create(true).truncate(false).read(true).write(true)
+                    .open(root.join(WAL_NAME))?;
+                // Replay first: if the evidence is insufficient the original files stay untouched
+                // and the open fails with an explicit loss report. A half-written final frame is
+                // truncated by replay and never counted as a confirmed write.
+                let mut recovery = Self::replay(&mut log, &mut recovered)?;
+                // Evidence confirmed every durable write. Preserve any damaged bytes, then publish
+                // the recovered state so the store stays writable. Replay already truncated any
+                // incomplete final frame and positioned the cursor at the log end; keep it there.
+                if primary.exists() {
+                    let quarantine = Self::quarantine_path(root);
+                    fs::rename(&primary, &quarantine)?;
+                    sync_dir(root)?;
+                    recovery.quarantined_checkpoint = true;
+                }
+                let bytes = Self::encode_checkpoint(&recovered)?;
+                replace_file(&primary, &bytes)?;
+                recovery.recovered_from_backup = true;
+                return Ok((
+                    Self {
+                        root: root.to_path_buf(),
+                        log,
+                        _lock,
+                        poisoned: false,
+                        recovery,
+                    },
+                    recovered,
+                ));
+            }
+        };
         let mut log = OpenOptions::new().create(true).truncate(false).read(true).write(true)
             .open(root.join(WAL_NAME))?;
         sync_dir(root)?;
@@ -94,10 +151,25 @@ impl Journal {
         Ok((Self { root: root.to_path_buf(), log, _lock, poisoned: false, recovery }, catalog))
     }
 
-    fn read_checkpoint(root: &Path) -> Result<Catalog> {
-        let file = File::open(root.join(CHECKPOINT_NAME)).map_err(|error| {
+    fn quarantine_path(root: &Path) -> PathBuf {
+        let path = root.join(QUARANTINE_NAME);
+        if !path.exists() {
+            return path;
+        }
+        let mut suffix = 1;
+        loop {
+            let candidate = root.join(format!("{QUARANTINE_NAME}.{suffix}"));
+            if !candidate.exists() {
+                return candidate;
+            }
+            suffix += 1;
+        }
+    }
+
+    fn read_checkpoint_file(path: &Path) -> Result<Catalog> {
+        let file = File::open(path).map_err(|error| {
             if error.kind() == io::ErrorKind::NotFound {
-                Error::Missing("storage checkpoint is missing".into())
+                Error::Missing(format!("checkpoint {} is missing", path.display()))
             } else {
                 error.into()
             }
@@ -105,16 +177,20 @@ impl Journal {
         let mut bytes = Vec::new();
         file.take((MAX_FRAME + FRAME_HEADER + 1) as u64).read_to_end(&mut bytes)?;
         let mut decoder = Decoder::new(unframe(CHECKPOINT_MAGIC, &bytes)
-            .map_err(|error| Error::Corrupt(format!("checkpoint: {error}")))?);
+            .map_err(|error| Error::Corrupt(format!("checkpoint {}: {error}", path.display())))?);
         let catalog = Catalog::decode(&mut decoder)?;
         decoder.end()?;
         Ok(catalog)
     }
 
-    fn write_checkpoint(root: &Path, catalog: &Catalog) -> Result<u64> {
+    fn encode_checkpoint(catalog: &Catalog) -> Result<Vec<u8>> {
         let mut encoder = Encoder::default();
         catalog.encode(&mut encoder)?;
-        let bytes = frame(CHECKPOINT_MAGIC, &encoder.finish())?;
+        frame(CHECKPOINT_MAGIC, &encoder.finish())
+    }
+
+    fn write_checkpoint(root: &Path, catalog: &Catalog) -> Result<u64> {
+        let bytes = Self::encode_checkpoint(catalog)?;
         replace_file(&root.join(CHECKPOINT_NAME), &bytes)?;
         Ok(bytes.len() as u64)
     }
@@ -187,16 +263,96 @@ impl Journal {
 
     pub fn checkpoint(&mut self, catalog: &Catalog, fault: Fault) -> Result<u64> {
         self.writable()?;
+        // Retain the last known-good checkpoint before publishing a new one. The backup keeps the
+        // WAL prefix that brought the store to its serial, so the WAL is only trimmed up to what
+        // the backup covers — never past it. This pair lets a later open rebuild a torn primary by
+        // replaying every confirmed frame that followed the backup.
+        let backup_serial = Self::rotate_checkpoint_backup(&self.root)?;
         let bytes = Self::write_checkpoint(&self.root, catalog)?;
         fault.stop(Fault::AfterCheckpoint, catalog.serial);
-        let result = self.log.set_len(0)
-            .and_then(|()| self.log.seek(SeekFrom::Start(0)))
-            .and_then(|_| self.log.sync_all());
-        if let Err(error) = result {
+        if let Err(error) = self.trim_wal_to(backup_serial) {
             self.poisoned = true;
-            return Err(error.into());
+            return Err(error);
         }
         Ok(bytes)
+    }
+
+    /// Publishes the trimmed WAL atomically: the surviving suffix is written to a temporary file
+    /// and renamed over the live log, so a crash at any point leaves either the old complete log
+    /// or the new complete log — never a half-shifted one.
+    fn trim_wal_to(&mut self, covered_serial: u64) -> Result<()> {
+        let path = self.root.join(WAL_NAME);
+        let tmp = self.root.join(WAL_TMP_NAME);
+        let mut reader = File::open(&path)?;
+        let total = reader.metadata()?.len();
+        let mut offset = 0u64;
+        let mut cut = 0u64;
+        while offset < total {
+            if total - offset < FRAME_HEADER as u64 {
+                break;
+            }
+            let mut header_bytes = [0u8; FRAME_HEADER];
+            reader.read_exact(&mut header_bytes)?;
+            let header = match Header::decode(WAL_MAGIC, &header_bytes) {
+                Ok(header) => header,
+                Err(_) => break,
+            };
+            let end = offset + FRAME_HEADER as u64 + header.length as u64;
+            if end > total {
+                break;
+            }
+            let mut payload = vec![0; header.length];
+            reader.read_exact(&mut payload)?;
+            if header.verify(&payload).is_err() {
+                break;
+            }
+            let (serial, _) = match Event::decode(&payload) {
+                Ok(decoded) => decoded,
+                Err(_) => break,
+            };
+            offset = end;
+            if serial <= covered_serial {
+                cut = end;
+            } else {
+                break;
+            }
+        }
+        drop(reader);
+        if cut == 0 {
+            return Ok(());
+        }
+        // A stale temp log can only be the residue of a trim that crashed before its rename.
+        // Remove it before publishing a fresh one so it never accumulates.
+        if tmp.exists() {
+            fs::remove_file(&tmp)?;
+        }
+        // Copy the surviving suffix into the temp log, then atomically replace the live file.
+        {
+            let mut reader = File::open(&path)?;
+            reader.seek(SeekFrom::Start(cut))?;
+            let mut writer = OpenOptions::new().create(true).truncate(true).write(true).open(&tmp)?;
+            io::copy(&mut reader, &mut writer)?;
+            writer.sync_all()?;
+        }
+        fs::rename(&tmp, &path)?;
+        sync_dir(&self.root)?;
+        // The old handle now points at an unlinked inode; reopen the published log.
+        self.log = OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&path)?;
+        self.log.seek(SeekFrom::End(0))?;
+        Ok(())
+    }
+
+    /// Atomically promotes the current primary checkpoint to the backup slot. The returned serial
+    /// bounds how far the WAL may be trimmed while keeping the backup replayable.
+    fn rotate_checkpoint_backup(root: &Path) -> Result<u64> {
+        let primary = root.join(CHECKPOINT_NAME);
+        if !primary.exists() {
+            return Err(Error::Missing("storage checkpoint is missing".into()));
+        }
+        let catalog = Self::read_checkpoint_file(&primary)?;
+        let bytes = fs::read(&primary)?;
+        replace_file(&root.join(CHECKPOINT_BACKUP_NAME), &bytes)?;
+        Ok(catalog.serial)
     }
 
     pub fn writable(&self) -> Result<()> {

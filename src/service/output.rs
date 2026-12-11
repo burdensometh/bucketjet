@@ -189,5 +189,7 @@ pub fn recovery(value: Recovery) -> Json {
         ("applied", value.records_applied.into()),
         ("covered", value.records_covered.into()),
         ("discarded", value.bytes_discarded.into()),
+        ("recovered_from_backup", value.recovered_from_backup.into()),
+        ("quarantined_checkpoint", value.quarantined_checkpoint.into()),
     ])
 }
